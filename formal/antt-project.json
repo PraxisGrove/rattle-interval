@@ -1,0 +1,6 @@
+{
+  "name": "rattle_interval_formal",
+  "mounts": {
+    "std": "../.antt-std"
+  }
+}

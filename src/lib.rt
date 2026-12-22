@@ -1,0 +1,299 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-interval`: Pure-Rattle Interval Trees, Disjoint Range Coalescing, Fenwick BIT & Segment Trees.
+//!
+//! Provides:
+//! - **IntervalIndex<V>** for stabbing (`query_point`) & overlap (`query_overlap`) queries on `[start, end)`
+//! - **DisjointIntervals** coalescing union & range subtraction for maintenance/trading schedules
+//! - **FenwickTree** (Binary Indexed Tree) $O(\log N)$ prefix-sum & point update
+//! - **SegmentTree** $O(\log N)$ range sum / min / max queries and point updates
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::vec::Vec;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Interval {
+    pub start: u64,
+    pub end: u64, // half-open [start, end)
+}
+
+impl Interval {
+    pub fn new(start: u64, end: u64) -> Option<Interval> {
+        if start < end {
+            Some(Interval { start, end })
+        } else {
+            None
+        }
+    }
+
+    pub fn overlaps(&self, other: Interval) -> bool {
+        self.start < other.end && other.start < self.end
+    }
+
+    pub fn contains_point(&self, p: u64) -> bool {
+        p >= self.start && p < self.end
+    }
+}
+
+/// Sorted max-end augmented interval index supporting fast stabbing & overlap queries.
+#[derive(Clone, Debug)]
+pub struct IntervalIndex<V: Clone> {
+    items: Vec<(Interval, V)>,
+    prefix_max_end: Vec<u64>,
+    dirty: bool,
+}
+
+impl<V: Clone> IntervalIndex<V> {
+    pub fn new() -> IntervalIndex<V> {
+        IntervalIndex {
+            items: Vec::new(),
+            prefix_max_end: Vec::new(),
+            dirty: false,
+        }
+    }
+
+    pub fn insert(&mut self, iv: Interval, val: V) {
+        self.items.push((iv, val));
+        self.dirty = true;
+    }
+
+    fn ensure_built(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        self.items.sort_by_key(|(iv, _)| (iv.start, iv.end));
+        self.prefix_max_end.clear();
+        let mut m = 0u64;
+        for (iv, _) in &self.items {
+            if iv.end > m {
+                m = iv.end;
+            }
+            self.prefix_max_end.push(m);
+        }
+        self.dirty = false;
+    }
+
+    pub fn query_overlap(&mut self, q: Interval) -> Vec<(Interval, V)> {
+        self.ensure_built();
+        let mut out = Vec::new();
+        // Upper bound: first index where start >= q.end cannot overlap
+        let upper = self.items.partition_point(|(iv, _)| iv.start < q.end);
+        for i in (0..upper).rev() {
+            if self.prefix_max_end[i] <= q.start {
+                break; // No earlier interval can possibly reach q.start!
+            }
+            if self.items[i].0.overlaps(q) {
+                out.push(self.items[i].clone());
+            }
+        }
+        out.reverse();
+        out
+    }
+
+    pub fn query_point(&mut self, point: u64) -> Vec<(Interval, V)> {
+        let Some(q) = Interval::new(point, point.saturating_add(1)) else {
+            return Vec::new();
+        };
+        self.query_overlap(q)
+    }
+}
+
+impl<V: Clone> Default for IntervalIndex<V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Coalesces overlapping or adjacent intervals into a canonical disjoint sorted set.
+pub fn coalesce_intervals(raw: &[Interval]) -> Vec<Interval> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let mut sorted = raw.to_vec();
+    sorted.sort();
+    let mut out = vec![sorted[0]];
+    for iv in sorted.into_iter().skip(1) {
+        let last = out.last_mut().unwrap();
+        if iv.start <= last.end {
+            if iv.end > last.end {
+                last.end = iv.end;
+            }
+        } else {
+            out.push(iv);
+        }
+    }
+    out
+}
+
+/// Subtracts `cut` from a disjoint interval set, returning the remaining disjoint intervals.
+pub fn subtract_interval(base: &[Interval], cut: Interval) -> Vec<Interval> {
+    let mut out = Vec::new();
+    for &iv in base {
+        if !iv.overlaps(cut) {
+            out.push(iv);
+        } else {
+            if iv.start < cut.start {
+                out.push(Interval { start: iv.start, end: cut.start });
+            }
+            if iv.end > cut.end {
+                out.push(Interval { start: cut.end, end: iv.end });
+            }
+        }
+    }
+    out
+}
+
+/// Binary Indexed Tree (`FenwickTree`) for $O(\log N)$ point additions & prefix/range sums.
+#[derive(Clone, Debug)]
+pub struct FenwickTree {
+    tree: Vec<i64>,
+}
+
+impl FenwickTree {
+    pub fn new(n: usize) -> FenwickTree {
+        FenwickTree {
+            tree: vec![0i64; n + 1],
+        }
+    }
+
+    pub fn add(&mut self, idx: usize, delta: i64) {
+        let mut i = idx + 1;
+        while i < self.tree.len() {
+            self.tree[i] = self.tree[i].wrapping_add(delta);
+            i += i & i.wrapping_neg();
+        }
+    }
+
+    /// Inclusive prefix sum over `0..=idx`.
+    pub fn prefix_sum(&self, idx: usize) -> i64 {
+        let mut i = (idx + 1).min(self.tree.len().saturating_sub(1));
+        let mut sum = 0i64;
+        while i > 0 {
+            sum = sum.wrapping_add(self.tree[i]);
+            i -= i & i.wrapping_neg();
+        }
+        sum
+    }
+
+    /// Half-open range sum over `[l, r)`.
+    pub fn range_sum(&self, l: usize, r: usize) -> i64 {
+        if l >= r {
+            return 0;
+        }
+        let right = self.prefix_sum(r - 1);
+        let left = if l == 0 { 0 } else { self.prefix_sum(l - 1) };
+        right.wrapping_sub(left)
+    }
+}
+
+/// Iterative Segment Tree supporting $O(\log N)$ point updates and `(sum, min, max)` range queries.
+#[derive(Clone, Debug)]
+pub struct SegmentTree {
+    n: usize,
+    sum: Vec<i64>,
+    min_v: Vec<i64>,
+    max_v: Vec<i64>,
+}
+
+impl SegmentTree {
+    pub fn from_slice(vals: &[i64]) -> SegmentTree {
+        let n = vals.len().max(1);
+        let mut sum = vec![0i64; 2 * n];
+        let mut min_v = vec![i64::MAX; 2 * n];
+        let mut max_v = vec![i64::MIN; 2 * n];
+        for (i, &v) in vals.iter().enumerate() {
+            sum[n + i] = v;
+            min_v[n + i] = v;
+            max_v[n + i] = v;
+        }
+        for i in (1..n).rev() {
+            sum[i] = sum[2 * i].wrapping_add(sum[2 * i + 1]);
+            min_v[i] = min_v[2 * i].min(min_v[2 * i + 1]);
+            max_v[i] = max_v[2 * i].max(max_v[2 * i + 1]);
+        }
+        SegmentTree { n, sum, min_v, max_v }
+    }
+
+    pub fn update(&mut self, idx: usize, val: i64) {
+        if idx >= self.n {
+            return;
+        }
+        let mut p = self.n + idx;
+        self.sum[p] = val;
+        self.min_v[p] = val;
+        self.max_v[p] = val;
+        p >>= 1;
+        while p > 0 {
+            self.sum[p] = self.sum[2 * p].wrapping_add(self.sum[2 * p + 1]);
+            self.min_v[p] = self.min_v[2 * p].min(self.min_v[2 * p + 1]);
+            self.max_v[p] = self.max_v[2 * p].max(self.max_v[2 * p + 1]);
+            p >>= 1;
+        }
+    }
+
+    /// Queries `(sum, min, max)` over half-open range `[l, r)`.
+    pub fn query(&self, mut l: usize, mut r: usize) -> Option<(i64, i64, i64)> {
+        if l >= r || r > self.n {
+            return None;
+        }
+        l += self.n;
+        r += self.n;
+        let mut s = 0i64;
+        let mut mn = i64::MAX;
+        let mut mx = i64::MIN;
+        while l < r {
+            if (l & 1) == 1 {
+                s = s.wrapping_add(self.sum[l]);
+                mn = mn.min(self.min_v[l]);
+                mx = mx.max(self.max_v[l]);
+                l += 1;
+            }
+            if (r & 1) == 1 {
+                r -= 1;
+                s = s.wrapping_add(self.sum[r]);
+                mn = mn.min(self.min_v[r]);
+                mx = mx.max(self.max_v[r]);
+            }
+            l >>= 1;
+            r >>= 1;
+        }
+        Some((s, mn, mx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interval_index_coalesce_fenwick_and_segment_tree() {
+        let mut idx = IntervalIndex::new();
+        idx.insert(Interval::new(10, 20).unwrap(), "a");
+        idx.insert(Interval::new(15, 30).unwrap(), "b");
+        idx.insert(Interval::new(40, 50).unwrap(), "c");
+        assert_eq!(idx.query_point(17).len(), 2);
+        assert_eq!(idx.query_overlap(Interval::new(25, 42).unwrap()).len(), 2);
+
+        let merged = coalesce_intervals(&[
+            Interval::new(10, 20).unwrap(),
+            Interval::new(20, 35).unwrap(),
+            Interval::new(50, 60).unwrap(),
+        ]);
+        assert_eq!(merged, vec![Interval::new(10, 35).unwrap(), Interval::new(50, 60).unwrap()]);
+        let after_cut = subtract_interval(&merged, Interval::new(15, 25).unwrap());
+        assert_eq!(after_cut.len(), 3);
+
+        let mut bit = FenwickTree::new(8);
+        for i in 0..8 {
+            bit.add(i, (i as i64 + 1) * 10);
+        }
+        assert_eq!(bit.range_sum(2, 6), 30 + 40 + 50 + 60);
+
+        let mut seg = SegmentTree::from_slice(&[100, 105, 98, 112, 103]);
+        assert_eq!(seg.query(1, 4), Some((105 + 98 + 112, 98, 112)));
+        seg.update(2, 120);
+        assert_eq!(seg.query(1, 4), Some((105 + 120 + 112, 105, 120)));
+    }
+}
